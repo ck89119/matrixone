@@ -76,6 +76,7 @@ type queryPublicationBinding struct {
 	meta                *SubscriptionMeta
 	snapshot            *Snapshot
 	ref                 uint32
+	newDefinition       bool
 	lowerCaseTableNames int64
 	sqlMode             string
 	divPrecision        int32
@@ -85,120 +86,268 @@ type queryPublicationBinding struct {
 	nullExtended        map[int32]bool
 }
 
+type queryPublicationSelectIssue struct {
+	feature string
+	clause  string
+}
+
 func ValidateQueryPublicationSelect(stmt *tree.Select) bool {
-	if stmt == nil || stmt.IsPerform || stmt.With != nil || stmt.RewriteOption != nil ||
-		stmt.TimeWindow != nil || len(stmt.OrderBy) != 0 || stmt.Limit != nil || stmt.RankOption != nil ||
-		stmt.Ep != nil || stmt.SelectLockInfo != nil {
-		return false
+	return firstQueryPublicationSelectIssue(stmt).feature == ""
+}
+
+// Walk clauses in SQL order and report the first rejected construct. For
+// supported expressions, visit operands in order and report the rejected child.
+func firstQueryPublicationSelectIssue(stmt *tree.Select) queryPublicationSelectIssue {
+	switch {
+	case stmt == nil:
+		return queryPublicationSelectIssue{feature: "missing SELECT"}
+	case stmt.IsPerform:
+		return queryPublicationSelectIssue{feature: "PERFORM"}
+	case stmt.With != nil:
+		return queryPublicationSelectIssue{feature: "WITH"}
+	case stmt.RewriteOption != nil:
+		return queryPublicationSelectIssue{feature: "query rewrite options"}
 	}
-	clause, ok := stmt.Select.(*tree.SelectClause)
-	if !ok || clause.Distinct || clause.Option != 0 || len(clause.Exprs) == 0 || clause.From == nil || len(clause.From.Tables) != 1 ||
-		clause.GroupBy != nil || clause.Having != nil {
-		return false
+
+	var clause *tree.SelectClause
+	switch selectExpr := stmt.Select.(type) {
+	case *tree.SelectClause:
+		clause = selectExpr
+	case *tree.UnionClause:
+		return queryPublicationSelectIssue{feature: strings.ToUpper(selectExpr.Type.String())}
+	case *tree.ParenSelect:
+		return queryPublicationSelectIssue{feature: "parenthesized SELECT"}
+	default:
+		return queryPublicationSelectIssue{feature: "unsupported SELECT form"}
 	}
+
+	switch {
+	case clause.Distinct:
+		return queryPublicationSelectIssue{"DISTINCT", "SELECT"}
+	case clause.Option != 0:
+		return queryPublicationSelectIssue{feature: "SELECT modifier"}
+	case len(clause.Exprs) == 0:
+		return queryPublicationSelectIssue{feature: "empty SELECT list"}
+	}
+
 	for _, project := range clause.Exprs {
 		if _, star := project.Expr.(tree.UnqualifiedStar); star {
 			continue
 		}
 		if name, ok := project.Expr.(*tree.UnresolvedName); ok && name.Star {
 			if name.NumParts > 3 || project.As != nil && !project.As.Empty() {
-				return false
+				return queryPublicationSelectIssue{"qualified wildcard with an alias or too many name parts", "SELECT list"}
 			}
 			continue
 		}
-		if !queryPublicationExpressionAllowed(project.Expr) {
-			return false
+		if feature := firstQueryPublicationExprIssue(project.Expr, false); feature != "" {
+			return queryPublicationSelectIssue{feature, "SELECT list"}
 		}
 	}
-	return queryPublicationTableAllowed(clause.From.Tables[0]) &&
-		(clause.Where == nil || queryPublicationTruthExpressionAllowed(clause.Where.Expr))
+
+	if clause.From == nil || len(clause.From.Tables) == 0 {
+		return queryPublicationSelectIssue{feature: "missing FROM source"}
+	}
+	if len(clause.From.Tables) != 1 {
+		return queryPublicationSelectIssue{"comma-separated table sources", "FROM"}
+	}
+	if issue := firstQueryPublicationTableIssue(clause.From.Tables[0]); issue.feature != "" {
+		return issue
+	}
+	if clause.Where != nil {
+		if feature := firstQueryPublicationExprIssue(clause.Where.Expr, true); feature != "" {
+			return queryPublicationSelectIssue{feature, "WHERE"}
+		}
+	}
+
+	switch {
+	case clause.GroupBy != nil:
+		return queryPublicationSelectIssue{feature: "GROUP BY"}
+	case clause.Having != nil:
+		return queryPublicationSelectIssue{feature: "HAVING"}
+	case stmt.TimeWindow != nil:
+		return queryPublicationSelectIssue{feature: "time window"}
+	case len(stmt.OrderBy) != 0:
+		return queryPublicationSelectIssue{feature: "ORDER BY"}
+	case stmt.Limit != nil:
+		return queryPublicationSelectIssue{feature: "LIMIT"}
+	case stmt.RankOption != nil:
+		return queryPublicationSelectIssue{feature: "rank options"}
+	case stmt.Ep != nil:
+		return queryPublicationSelectIssue{feature: "INTO"}
+	case stmt.SelectLockInfo != nil:
+		return queryPublicationSelectIssue{feature: strings.ToUpper(stmt.SelectLockInfo.LockType.String())}
+	default:
+		return queryPublicationSelectIssue{}
+	}
 }
 
-func queryPublicationTableAllowed(expr tree.TableExpr) bool {
+func firstQueryPublicationTableIssue(expr tree.TableExpr) queryPublicationSelectIssue {
 	switch n := expr.(type) {
 	case *tree.TableName:
-		return n.Catalog() == "" && n.AtTsExpr == nil && n.IcebergRef == nil
+		switch {
+		case n.Catalog() != "":
+			return queryPublicationSelectIssue{"catalog-qualified table name", "FROM"}
+		case n.AtTsExpr != nil || n.IcebergRef != nil:
+			return queryPublicationSelectIssue{"historical table reference", "FROM"}
+		}
 	case *tree.AliasedTableExpr:
-		return len(n.As.Cols) == 0 && len(n.IndexHints) == 0 && queryPublicationTableAllowed(n.Expr)
+		if issue := firstQueryPublicationTableIssue(n.Expr); issue.feature != "" {
+			return issue
+		}
+		switch {
+		case len(n.As.Cols) != 0:
+			return queryPublicationSelectIssue{"table alias column list", "FROM"}
+		case len(n.IndexHints) != 0:
+			return queryPublicationSelectIssue{"index hint", "FROM"}
+		}
 	case *tree.ParenTableExpr:
-		return queryPublicationTableAllowed(n.Expr)
+		return firstQueryPublicationTableIssue(n.Expr)
 	case *tree.JoinTableExpr:
-		if n.Option != "" || !queryPublicationTableAllowed(n.Left) {
-			return false
+		if issue := firstQueryPublicationTableIssue(n.Left); issue.feature != "" {
+			return issue
 		}
-		if n.Right == nil {
-			return n.Cond == nil
+		if n.Option != "" {
+			return queryPublicationSelectIssue{"join option", "FROM"}
 		}
-		condition, ok := n.Cond.(*tree.OnJoinCond)
-		return ok && (n.JoinType == tree.JOIN_TYPE_INNER || n.JoinType == tree.JOIN_TYPE_LEFT ||
-			n.JoinType == tree.JOIN_TYPE_CROSS) &&
-			queryPublicationTruthExpressionAllowed(condition.Expr) && queryPublicationTableAllowed(n.Right)
-	default:
-		return false
-	}
-}
-
-func queryPublicationTruthExpressionAllowed(expr tree.Expr) bool {
-	// The MySQL binder can fold a bare BIT/HEX literal to BOOL before the
-	// bound-plan admission check sees its session-dependent conversion.
-	for {
-		switch e := expr.(type) {
-		case *tree.ParenExpr:
-			expr = e.Expr
-		case *tree.NumVal:
-			switch e.ValType {
-			case tree.P_hexnum, tree.P_bit, tree.P_ScoreBinary, tree.P_ScoreBinaryHexnum:
-				return false
-			default:
-				return queryPublicationExpressionAllowed(expr)
-			}
+		if n.Right == nil && n.Cond == nil {
+			return queryPublicationSelectIssue{}
+		}
+		switch n.JoinType {
+		case tree.JOIN_TYPE_INNER, tree.JOIN_TYPE_LEFT, tree.JOIN_TYPE_CROSS:
 		default:
-			return queryPublicationExpressionAllowed(expr)
+			return queryPublicationSelectIssue{n.JoinType + " join", "FROM"}
 		}
+		if issue := firstQueryPublicationTableIssue(n.Right); issue.feature != "" {
+			return issue
+		}
+		switch condition := n.Cond.(type) {
+		case *tree.OnJoinCond:
+			if feature := firstQueryPublicationExprIssue(condition.Expr, true); feature != "" {
+				return queryPublicationSelectIssue{feature, "JOIN ON"}
+			}
+		case *tree.UsingJoinCond:
+			return queryPublicationSelectIssue{"JOIN USING", "FROM"}
+		default:
+			return queryPublicationSelectIssue{"join without an ON condition", "FROM"}
+		}
+	case *tree.Select, *tree.Subquery:
+		return queryPublicationSelectIssue{"subquery", "FROM"}
+	default:
+		return queryPublicationSelectIssue{"unsupported table expression", "FROM"}
 	}
+	return queryPublicationSelectIssue{}
 }
 
-func queryPublicationExpressionAllowed(expr tree.Expr) bool {
+func firstQueryPublicationExprIssue(expr tree.Expr, truth bool) string {
 	switch n := expr.(type) {
 	case *tree.UnresolvedName:
-		return !n.Star && n.NumParts <= 3
-	case *tree.NumVal:
-		return n.ValType != tree.P_star
-	case *tree.StrVal:
-		return true
-	case *tree.ParenExpr:
-		return queryPublicationExpressionAllowed(n.Expr)
-	case *tree.AndExpr:
-		return queryPublicationTruthExpressionAllowed(n.Left) && queryPublicationTruthExpressionAllowed(n.Right)
-	case *tree.OrExpr:
-		return queryPublicationTruthExpressionAllowed(n.Left) && queryPublicationTruthExpressionAllowed(n.Right)
-	case *tree.XorExpr:
-		return queryPublicationTruthExpressionAllowed(n.Left) && queryPublicationTruthExpressionAllowed(n.Right)
-	case *tree.NotExpr:
-		return queryPublicationTruthExpressionAllowed(n.Expr)
-	case *tree.IsNullExpr:
-		return queryPublicationExpressionAllowed(n.Expr)
-	case *tree.IsNotNullExpr:
-		return queryPublicationExpressionAllowed(n.Expr)
-	case *tree.UnaryExpr:
-		if n.Op == tree.UNARY_MARK {
-			return queryPublicationTruthExpressionAllowed(n.Expr)
+		switch {
+		case n.Star:
+			return "wildcard"
+		case n.NumParts > 3:
+			return "column name with too many parts"
 		}
-		return (n.Op == tree.UNARY_PLUS || n.Op == tree.UNARY_MINUS) &&
-			queryPublicationExpressionAllowed(n.Expr)
+	case *tree.NumVal:
+		if n.ValType == tree.P_star {
+			return "wildcard"
+		}
+		// The MySQL binder can fold a bare BIT/HEX literal to BOOL before the
+		// bound-plan admission check sees its session-dependent conversion.
+		if truth {
+			switch n.ValType {
+			case tree.P_hexnum, tree.P_bit, tree.P_ScoreBinary, tree.P_ScoreBinaryHexnum:
+				return "BIT or hexadecimal literal"
+			}
+		}
+	case *tree.StrVal:
+		return ""
+	case *tree.ParenExpr:
+		return firstQueryPublicationExprIssue(n.Expr, truth)
+	case *tree.AndExpr:
+		return firstQueryPublicationOperandIssue(n.Left, n.Right, true)
+	case *tree.OrExpr:
+		return firstQueryPublicationOperandIssue(n.Left, n.Right, true)
+	case *tree.XorExpr:
+		return firstQueryPublicationOperandIssue(n.Left, n.Right, true)
+	case *tree.NotExpr:
+		return firstQueryPublicationExprIssue(n.Expr, true)
+	case *tree.IsNullExpr:
+		return firstQueryPublicationExprIssue(n.Expr, false)
+	case *tree.IsNotNullExpr:
+		return firstQueryPublicationExprIssue(n.Expr, false)
+	case *tree.IsTrueExpr:
+		return "IS TRUE"
+	case *tree.IsNotTrueExpr:
+		return "IS NOT TRUE"
+	case *tree.IsFalseExpr:
+		return "IS FALSE"
+	case *tree.IsNotFalseExpr:
+		return "IS NOT FALSE"
+	case *tree.IsUnknownExpr:
+		return "IS UNKNOWN"
+	case *tree.IsNotUnknownExpr:
+		return "IS NOT UNKNOWN"
+	case *tree.UnaryExpr:
+		switch n.Op {
+		case tree.UNARY_MARK:
+			return firstQueryPublicationExprIssue(n.Expr, true)
+		case tree.UNARY_PLUS, tree.UNARY_MINUS:
+			return firstQueryPublicationExprIssue(n.Expr, false)
+		default:
+			return n.Op.ToString()
+		}
 	case *tree.BinaryExpr:
 		switch n.Op {
 		case tree.PLUS, tree.MINUS, tree.MULTI, tree.DIV, tree.INTEGER_DIV, tree.MOD:
-			return queryPublicationExpressionAllowed(n.Left) && queryPublicationExpressionAllowed(n.Right)
+			return firstQueryPublicationOperandIssue(n.Left, n.Right, false)
+		default:
+			return strings.ToUpper(n.Op.ToString())
 		}
 	case *tree.ComparisonExpr:
 		switch n.Op {
 		case tree.EQUAL, tree.LESS_THAN, tree.LESS_THAN_EQUAL, tree.GREAT_THAN,
 			tree.GREAT_THAN_EQUAL, tree.NOT_EQUAL, tree.NULL_SAFE_EQUAL:
-			return n.Escape == nil && queryPublicationExpressionAllowed(n.Left) && queryPublicationExpressionAllowed(n.Right)
+			if n.Escape != nil {
+				return "ESCAPE"
+			}
+			return firstQueryPublicationOperandIssue(n.Left, n.Right, false)
+		default:
+			return strings.ToUpper(n.Op.ToString())
 		}
+	case *tree.FuncExpr:
+		if n.FuncName != nil && n.FuncName.Origin() != "" {
+			return strings.ToUpper(n.FuncName.Origin())
+		}
+		if name, ok := n.Func.FunctionReference.(*tree.UnresolvedName); ok && name.ColName() != "" {
+			return strings.ToUpper(name.ColName())
+		}
+		return "function call"
+	case *tree.CaseExpr:
+		return "CASE"
+	case *tree.Subquery:
+		return "subquery"
+	case *tree.CastExpr, *tree.BitCastExpr:
+		return "cast expression"
+	case *tree.RangeCond:
+		return "BETWEEN"
+	case *tree.Tuple:
+		return "tuple"
+	case *tree.ParamExpr:
+		return "parameter marker"
+	case *tree.VarExpr:
+		return "variable reference"
+	default:
+		return "unsupported expression"
 	}
-	return false
+	return ""
+}
+
+func firstQueryPublicationOperandIssue(left, right tree.Expr, truth bool) string {
+	if feature := firstQueryPublicationExprIssue(left, truth); feature != "" {
+		return feature
+	}
+	return firstQueryPublicationExprIssue(right, truth)
 }
 
 // ParseQueryPublicationSelect returns the single frozen SELECT owned by its caller.
@@ -216,8 +365,15 @@ func ParseQueryPublicationSelect(ctx context.Context, d *pubsub.QueryPublication
 }
 
 func BuildQueryPublicationDefinition(ctx CompilerContext, stmt *tree.Select, meta *SubscriptionMeta, lower int64, mode string, divPrecision int32) (*pubsub.QueryPublicationDefinition, error) {
+	issue := firstQueryPublicationSelectIssue(stmt)
+	if issue.feature != "" {
+		if issue.clause == "" {
+			return nil, moerr.NewNotSupportedf(ctx.GetContext(), "query publication SELECT contains %s", issue.feature)
+		}
+		return nil, moerr.NewNotSupportedf(ctx.GetContext(), "query publication SELECT contains %s in %s", issue.feature, issue.clause)
+	}
 	builder := NewQueryBuilder(pb.Query_SELECT, ctx, false, true)
-	_, def, err := builder.bindQueryPublicationSelect(stmt, meta, nil, lower, mode, divPrecision, 0)
+	_, def, err := builder.bindQueryPublicationSelect(stmt, meta, nil, lower, mode, divPrecision, 0, true)
 	if err != nil {
 		return nil, err
 	}
@@ -234,17 +390,17 @@ func BuildQueryPublicationDefinition(ctx CompilerContext, stmt *tree.Select, met
 // RebindQueryPublicationDefinition verifies a restored or historical schema
 // against the persisted SELECT using the author's parsing settings.
 func RebindQueryPublicationDefinition(ctx CompilerContext, stmt *tree.Select, meta *SubscriptionMeta, snapshot *Snapshot, def *pubsub.QueryPublicationDefinition) (*pubsub.QueryPublicationDefinition, error) {
+	if !ValidateQueryPublicationSelect(stmt) {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "query publication SELECT")
+	}
 	builder := NewQueryBuilder(pb.Query_SELECT, ctx, false, true)
-	_, actual, err := builder.bindQueryPublicationSelect(stmt, meta, snapshot, def.LowerCaseTableNames, def.SQLMode, def.DivPrecisionIncrement, 0)
+	_, actual, err := builder.bindQueryPublicationSelect(stmt, meta, snapshot, def.LowerCaseTableNames, def.SQLMode, def.DivPrecisionIncrement, 0, false)
 	return actual, err
 }
 
-func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta *SubscriptionMeta, snapshot *Snapshot, lower int64, mode string, divPrecision int32, ref uint32) (int32, *pubsub.QueryPublicationDefinition, error) {
-	if !ValidateQueryPublicationSelect(stmt) {
-		return 0, nil, moerr.NewNotSupported(builder.GetContext(), "query publication SELECT")
-	}
+func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta *SubscriptionMeta, snapshot *Snapshot, lower int64, mode string, divPrecision int32, ref uint32, newDefinition bool) (int32, *pubsub.QueryPublicationDefinition, error) {
 	binding := &queryPublicationBinding{
-		meta: meta, snapshot: snapshot, ref: ref, lowerCaseTableNames: lower, sqlMode: mode, divPrecision: divPrecision,
+		meta: meta, snapshot: snapshot, ref: ref, newDefinition: newDefinition, lowerCaseTableNames: lower, sqlMode: mode, divPrecision: divPrecision,
 		tables:       make(map[string]*pubsub.QueryPublicationSource),
 		scans:        make(map[int32]*pb.Node),
 		nullExtended: make(map[int32]bool),
@@ -951,7 +1107,7 @@ func (builder *QueryBuilder) bindQueryPublication(meta *SubscriptionMeta, outer 
 		PublicationName: meta.Name, DefinitionId: d.ID, OriginViews: slices.Clone(outer.viewChain),
 	})
 	node, actual, err := builder.bindQueryPublicationSelect(stmt, meta, nil, d.LowerCaseTableNames, d.SQLMode, d.DivPrecisionIncrement,
-		uint32(len(builder.qry.QueryPublicationReferences)))
+		uint32(len(builder.qry.QueryPublicationReferences)), false)
 	if err != nil || !QueryPublicationContractMatches(d, actual, true) {
 		return 0, fail()
 	}

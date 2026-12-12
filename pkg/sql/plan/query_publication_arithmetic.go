@@ -44,6 +44,10 @@ func (b *baseBinder) bindQueryPublicationArithmetic(name string, args []*Expr) (
 	switch name {
 	case "/":
 		if (left.IsDecimal() || right.IsDecimal()) && !left.IsFloat() && !right.IsFloat() {
+			// Keep the original overload for definitions already in the catalog.
+			if binding.newDefinition {
+				return nil, moerr.NewNotSupported(ctx, "DECIMAL division (/) in a query publication")
+			}
 			return bindQueryPublicationDivide(ctx, args, binding.divPrecision)
 		}
 		return bindQueryPublicationGuardedDivisor(ctx, name, args)

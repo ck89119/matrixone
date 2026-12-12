@@ -47,10 +47,10 @@ create publication mode_set_and database query_sales query
 not supported: session-dependent predicate in a query publication
 create publication mode_bit_not database query_sales query
 (select id from mode_sensitive where not b'0') account query_reader;
-not supported: query publication SELECT
+not supported: query publication SELECT contains BIT or hexadecimal literal in WHERE
 create publication mode_hex_on database query_sales query
 (select d.id from mode_sensitive d join mode_sensitive r on (x'01')) account query_reader;
-not supported: query publication SELECT
+not supported: query publication SELECT contains BIT or hexadecimal literal in JOIN ON
 set sql_mode = 'MATRIXONE_NATIVE';
 create publication mode_predicate_native database query_sales query
 (select id from mode_sensitive where flag) account query_reader;
@@ -72,10 +72,10 @@ create publication mode_set_and_native database query_sales query
 not supported: session-dependent predicate in a query publication
 create publication mode_bit_not_native database query_sales query
 (select id from mode_sensitive where not b'0') account query_reader;
-not supported: query publication SELECT
+not supported: query publication SELECT contains BIT or hexadecimal literal in WHERE
 create publication mode_hex_on_native database query_sales query
 (select d.id from mode_sensitive d join mode_sensitive r on (x'01')) account query_reader;
-not supported: query publication SELECT
+not supported: query publication SELECT contains BIT or hexadecimal literal in JOIN ON
 create publication query_set_projection database query_sales query
 (select d.flag, d.flags as named_flags, r.flag as nullable_flag, r.flags as nullable_flags,
 d.empty_label, x'01' as raw_payload
@@ -127,13 +127,25 @@ create publication if not exists paid_orders database missing_database query
 (select bad from missing_table) account query_reader;
 create publication unsupported_query database query_sales query
 (select id from orders where 0 = 1 and rand() > 0) account query_reader;
-not supported: query publication SELECT
+not supported: query publication SELECT contains RAND in WHERE
 create publication unsupported_query database query_sales query
 (select (select 1) from orders) account query_reader;
-not supported: query publication SELECT
+not supported: query publication SELECT contains subquery in SELECT list
 create publication unsupported_query database query_sales query
 (select o.id, c.id from orders o join customers c on c.id = o.customer_id) account query_reader;
 invalid input: query publication output requires unique column names
+create publication unsupported_query database query_sales query
+(select count(*) as n from orders) account query_reader;
+not supported: query publication SELECT contains COUNT in SELECT list
+create publication unsupported_query database query_sales query
+(select case when id = 1 then 1 else 0 end as flag from orders) account query_reader;
+not supported: query publication SELECT contains CASE in SELECT list
+create publication unsupported_query database query_sales query
+(select id from orders where lower(status) = 'paid') account query_reader;
+not supported: query publication SELECT contains LOWER in WHERE
+create publication unsupported_query database query_sales query
+(select json_extract(private_note, '$.key') as k from orders) account query_reader;
+not supported: query publication SELECT contains JSON_EXTRACT in SELECT list
 show create publication paid_orders;
 ➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]  ¦  sql_mode[12,-1,0]  ¦  div_precision_increment[-5,64,0]  ¦  lower_case_table_names[-5,64,0]  𝄀
 paid_orders  ¦  CREATE PUBLICATION `paid_orders` DATABASE `query_sales` QUERY (select `o`.`id` as `order_id`, `c`.`region` as `region`, `c`.`id` as `matched_customer`, `o`.`amount` as `amount` from `orders` as `o` left join `query_sales`.`customers` as `c` on `o`.`customer_id` = `c`.`id` where `o`.`status` = 'paid') ACCOUNT `query_reader`,`query_reader_two`  ¦  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_ZERO_DATE,NO_ZERO_IN_DATE,ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES  ¦  4  ¦  1
@@ -544,13 +556,11 @@ set @publication_old_div_precision = @@div_precision_increment;
 set div_precision_increment = 4;
 create publication query_decimal_division database query_sales query
 (select a / b as quotient from decimal_division) account query_reader;
+not supported: DECIMAL division (/) in a query publication
 set div_precision_increment = @publication_old_div_precision;
-create database query_sub_decimal_division from sys publication query_decimal_division;
-select quotient from query_sub_decimal_division.query_decimal_division;
-➤ quotient[3,22,4]  𝄀
-0.0000
-drop database query_sub_decimal_division;
-drop publication query_decimal_division;
+select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'query_decimal_division';
+➤ count(*)[-5,64,0]  𝄀
+0
 prepare show_missing_pub from 'show create publication query_prepared_show';
 execute show_missing_pub;
 ➤ Publication[12,-1,0]  ¦  Create Publication[12,-1,0]

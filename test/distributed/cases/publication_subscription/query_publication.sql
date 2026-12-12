@@ -109,6 +109,14 @@ create publication unsupported_query database query_sales query
     (select (select 1) from orders) account query_reader;
 create publication unsupported_query database query_sales query
     (select o.id, c.id from orders o join customers c on c.id = o.customer_id) account query_reader;
+create publication unsupported_query database query_sales query
+    (select count(*) as n from orders) account query_reader;
+create publication unsupported_query database query_sales query
+    (select case when id = 1 then 1 else 0 end as flag from orders) account query_reader;
+create publication unsupported_query database query_sales query
+    (select id from orders where lower(status) = 'paid') account query_reader;
+create publication unsupported_query database query_sales query
+    (select json_extract(private_note, '$.key') as k from orders) account query_reader;
 show create publication paid_orders;
 select pub_name, scope_kind, all_table, table_list, query_definition is not null
     from mo_catalog.mo_pubs where account_id = 0
@@ -363,12 +371,7 @@ set div_precision_increment = 4;
 create publication query_decimal_division database query_sales query
     (select a / b as quotient from decimal_division) account query_reader;
 set div_precision_increment = @publication_old_div_precision;
--- @session:id=1&user=query_reader:admin&password=111
-create database query_sub_decimal_division from sys publication query_decimal_division;
-select quotient from query_sub_decimal_division.query_decimal_division;
-drop database query_sub_decimal_division;
--- @session
-drop publication query_decimal_division;
+select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'query_decimal_division';
 
 -- 另一连接替换同名发布后，EXECUTE 使用当前发布类型对应的列。
 prepare show_missing_pub from 'show create publication query_prepared_show';

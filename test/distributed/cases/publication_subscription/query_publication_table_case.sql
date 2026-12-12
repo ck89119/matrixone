@@ -11,7 +11,7 @@ set global lower_case_table_names = 0;
 select @@lower_case_table_names;
 create database case_source;
 create table case_source.orders(id int primary key);
-create table case_source.Rates(id int primary key, rate decimal(4,0), divisor decimal(4,0));
+create table case_source.Rates(id int primary key, rate double, divisor double);
 insert into case_source.orders values (1),(2);
 insert into case_source.Rates values (1,10,3);
 

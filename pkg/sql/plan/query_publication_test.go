@@ -107,6 +107,80 @@ func TestQueryPublicationSelectWhitelist(t *testing.T) {
 	}
 }
 
+func TestQueryPublicationAuthorSelectDiagnostics(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	for _, tc := range []struct {
+		name string
+		sql  string
+		want string
+	}{
+		{"aggregate", "select count(*) from terms group by id", "COUNT in SELECT list"},
+		{"case", "select case when id > 0 then 1 else 0 end from terms", "CASE in SELECT list"},
+		{"scalar function", "select lower(amount) from terms", "LOWER in SELECT list"},
+		{"json function", "select json_extract(amount, '$.private') from terms", "JSON_EXTRACT in SELECT list"},
+		{"first nested operand", "select (id + abs(amount)) + lower(amount) from terms", "ABS in SELECT list"},
+		{"first projection", "select id, lower(amount), count(*) from terms order by id", "LOWER in SELECT list"},
+		{"where", "select id from terms where false and (id > abs(amount))", "ABS in WHERE"},
+		{"join on", "select a.id from terms a join terms b on (b.id = abs(a.id)) where rand() > 0", "ABS in JOIN ON"},
+		{"bit truth operand", "select id from terms where id > 0 and not (b'1')", "BIT or hexadecimal literal in WHERE"},
+		{"from subquery", "select d.id from (select id from terms) d where rand() > 0", "subquery in FROM"},
+		{"subquery on join right side", "select a.id from terms a join (select id from terms) b on a.id = b.id", "subquery in FROM"},
+		{"distinct", "select distinct lower(amount) from terms", "DISTINCT in SELECT"},
+		{"select modifier", "select all id from terms", "SELECT modifier"},
+		{"parenthesized select", "(select id from terms)", "parenthesized SELECT"},
+		{"perform", "perform select id from terms", "PERFORM"},
+		{"comma join", "select a.id from terms a, terms b where rand() > 0", "join without an ON condition in FROM"},
+		{"cross join", "select a.id from terms a cross join terms b", "join without an ON condition in FROM"},
+		{"right join", "select a.id from terms a right join terms b on a.id = b.id", "RIGHT join in FROM"},
+		{"index hint", "select id from terms force index (primary)", "index hint in FROM"},
+		{"comparison", "select id from terms where amount like '1%'", "LIKE in WHERE"},
+		{"cast", "select id from terms where cast(amount as signed) > 0", "cast expression in WHERE"},
+		{"range", "select id from terms where amount between 0 and 9", "BETWEEN in WHERE"},
+		{"tuple", "select (id, amount) from terms", "tuple in SELECT list"},
+		{"is true", "select id from terms where (amount > 0) is true", "IS TRUE in WHERE"},
+		{"is not true", "select id from terms where (amount > 0) is not true", "IS NOT TRUE in WHERE"},
+		{"is false", "select id from terms where (amount > 0) is false", "IS FALSE in WHERE"},
+		{"is not false", "select id from terms where (amount > 0) is not false", "IS NOT FALSE in WHERE"},
+		{"is unknown", "select id from terms where (amount > 0) is unknown", "IS UNKNOWN in WHERE"},
+		{"is not unknown", "select id from terms where (amount > 0) is not unknown", "IS NOT UNKNOWN in WHERE"},
+		{"session variable", "select a.id from terms a join terms b on b.id = @selected_id", "variable reference in JOIN ON"},
+		{"unary operator", "select ~amount from terms", "~ in SELECT list"},
+		{"binary operator", "select amount | 1 from terms", "| in SELECT list"},
+		{"group by", "select id from terms group by id order by id", "GROUP BY"},
+		{"having", "select id from terms having id > 0", "HAVING"},
+		{"time window", "select id from terms interval(id, 1, second) order by id", "time window"},
+		{"order by", "select id from terms order by id limit 1", "ORDER BY"},
+		{"rank option", "select id from terms by rank with option 'mode=test'", "rank options"},
+		{"export", "select id from terms into outfile 'publication.csv'", "INTO"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = BuildQueryPublicationDefinition(ctx, stmt.(*tree.Select), ctx.meta, 1, "", 4)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+			require.EqualError(t, err, "not supported: query publication SELECT contains "+tc.want)
+		})
+	}
+}
+
+func TestQueryPublicationSubscriberSelectErrorStaysGeneric(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	def, err := pubsub.DecodeQueryPublication(ctx.meta.QueryDefinition)
+	require.NoError(t, err)
+	def.SQL = "select count(*) from terms where amount > 10"
+	encoded, err := json.Marshal(def)
+	require.NoError(t, err)
+	ctx.meta.QueryDefinition = string(encoded)
+
+	stmt, err := mysql.ParseOne(t.Context(), "select id from sub.export", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	_, err = bindAndOptimizeSelectQuery(planpb.Query_SELECT, ctx, stmt.(*tree.Select), false, false)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+	require.EqualError(t, err, "invalid input: query publication result export is unavailable")
+}
+
 func TestQueryPublicationFrozenSQLAdmission(t *testing.T) {
 	d := pubsub.QueryPublicationDefinition{}
 	for _, sql := range []string{
@@ -445,10 +519,8 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 }
 
 func TestQueryPublicationAuthorArithmeticSignature(t *testing.T) {
-	mock := NewMockOptimizer(false)
-	ctx := queryPublicationTestContext{MockCompilerContext: &mock.ctxt}
-	mock.ctxt.objects["terms"] = &ObjectRef{Obj: 9030, ObjName: "terms"}
-	mock.ctxt.tables["terms"] = &TableDef{
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	terms := &TableDef{
 		TblId: 9030, DbId: 70, Name: "terms", TableType: catalog.SystemOrdinaryRel,
 		Cols: []*ColDef{
 			{Name: "numerator", Seqnum: 0, Typ: Type{Id: int32(types.T_decimal64), Width: 12, Scale: 2, NotNullable: true}},
@@ -457,23 +529,67 @@ func TestQueryPublicationAuthorArithmeticSignature(t *testing.T) {
 			{Name: "b", Seqnum: 3, Typ: Type{Id: int32(types.T_uint32), Width: 32, Scale: -1, NotNullable: true}},
 		},
 	}
-	meta := &SubscriptionMeta{DbName: "sales", Name: "export", QueryDatabaseId: 70}
-	stmt, err := mysql.ParseOne(t.Context(), "select numerator/denominator as quotient, a-b as delta from terms", 1)
+	ctx.tables["terms"] = terms
+	quotient := Type{Id: int32(types.T_decimal128), Width: 20, Scale: 10}
+	delta := Type{Id: int32(types.T_int64), Width: 64, Scale: -1, NotNullable: true}
+	// Use the catalog shape written before new DECIMAL division was rejected.
+	definition := &pubsub.QueryPublicationDefinition{
+		Version: pubsub.QueryPublicationVersion, ID: "3f6b3290-f870-41ac-a57d-24cc9153c9c1",
+		SQL:                 "select numerator/denominator as quotient, a-b as delta from terms",
+		SQLMode:             "NO_UNSIGNED_SUBTRACTION",
+		LowerCaseTableNames: 1, DivPrecisionIncrement: 8,
+		Columns: []pubsub.QueryPublicationColumn{{Name: "quotient", Type: quotient}, {Name: "delta", Type: delta}},
+		Sources: []pubsub.QueryPublicationSource{{Name: "terms", LogicalID: 9030, PhysicalID: 9030}},
+	}
+	for _, i := range []int{2, 3, 1, 0} { // Catalog source columns are ordered by name.
+		col := terms.Cols[i]
+		definition.Sources[0].Columns = append(definition.Sources[0].Columns, pubsub.QueryPublicationColumn{
+			Name: col.Name, Sequence: col.Seqnum, Type: col.Typ, Charset: pubsub.QueryPublicationCharset(col.Typ, false),
+		})
+	}
+	frozen, err := ParseQueryPublicationSelect(t.Context(), definition)
 	require.NoError(t, err)
-	defer stmt.Free()
-	definition, err := BuildQueryPublicationDefinition(ctx, stmt.(*tree.Select), meta, 1, "NO_UNSIGNED_SUBTRACTION", 8)
-	require.NoError(t, err)
-	require.Len(t, definition.Columns, 2)
-	require.Equal(t, Type{Id: int32(types.T_decimal128), Width: 20, Scale: 10}, definition.Columns[0].Type)
-	require.Equal(t, Type{Id: int32(types.T_int64), Width: 64, Scale: -1, NotNullable: true}, definition.Columns[1].Type)
-	reboundSQL, err := ParseQueryPublicationSelect(t.Context(), definition)
-	require.NoError(t, err)
-	defer reboundSQL.Free()
+	defer frozen.Free()
+	_, err = BuildQueryPublicationDefinition(ctx, frozen, ctx.meta, 1, definition.SQLMode, definition.DivPrecisionIncrement)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+	require.ErrorContains(t, err, "DECIMAL division (/) in a query publication")
+
 	subscriberMode := ""
-	mock.ctxt.sqlModeOverride = &subscriberMode
-	rebound, err := RebindQueryPublicationDefinition(ctx, reboundSQL, meta, nil, definition)
+	ctx.sqlModeOverride = &subscriberMode
+	snapshot := &Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 123}}
+	rebound, err := RebindQueryPublicationDefinition(ctx, frozen, ctx.meta, snapshot, definition)
 	require.NoError(t, err)
 	require.True(t, QueryPublicationContractMatches(definition, rebound, true))
+
+	raw, err := pubsub.EncodeQueryPublication(definition)
+	require.NoError(t, err)
+	ctx.meta.QueryDefinition = string(raw)
+	subscriber := planQueryPublicationForTest(t, ctx, "select quotient, delta from sub.export")
+	require.Len(t, subscriber.GetQuery().GetQueryPublicationReferences(), 1)
+	columns := GetResultColumnsFromPlan(subscriber)
+	require.Len(t, columns, 2)
+	require.Equal(t, quotient, columns[0].Typ)
+	require.Equal(t, delta, columns[1].Typ)
+
+	divideOverloads := func(p *Plan) []int32 {
+		var overloads []int32
+		for _, node := range reachableIndexOrderNodes(p) {
+			for _, project := range node.ProjectList {
+				walkQueryPublicationExpr(project, func(e *Expr) {
+					if f := e.GetF(); f != nil {
+						id, overload := function.DecodeOverloadID(f.GetFunc().GetObj())
+						if id == function.DIV {
+							overloads = append(overloads, overload)
+						}
+					}
+				})
+			}
+		}
+		return overloads
+	}
+	require.Equal(t, []int32{function.QueryPublicationDivideOverload}, divideOverloads(subscriber))
+	ordinary := planQueryPublicationForTest(t, ctx, "select numerator/denominator from sales.terms")
+	require.Equal(t, []int32{0}, divideOverloads(ordinary))
 }
 
 func TestQueryPublicationAuthorTableNameCaseInJoin(t *testing.T) {
@@ -545,7 +661,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		width, scale int32
 	}{
 		{"a+b", types.T_decimal64, 18, 2}, {"b-a", types.T_decimal64, 18, 2},
-		{"a*b", types.T_decimal128, 20, 4}, {"a/b", types.T_decimal128, 18, 10},
+		{"a*b", types.T_decimal128, 20, 4},
 		{"a DIV b", types.T_int64, 9, 0}, {"b DIV a", types.T_int64, 13, 0},
 		{"(a DIV b) + (b DIV a)", types.T_int64, 9, 0},
 		{"(b DIV a) * (a DIV b)", types.T_int64, 13, 0},
@@ -558,7 +674,7 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 		{"a+i", types.T_decimal128, 13, 2}, {"a*i", types.T_decimal128, 18, 2},
 		{"a DIV i", types.T_int64, 7, 0}, {"a DIV u", types.T_uint64, 6, 0},
 		{"a%i", types.T_decimal128, 10, 2}, {"w+b", types.T_decimal128, 35, 10},
-		{"w*b", types.T_decimal256, 46, 12}, {"w/b", types.T_decimal256, 44, 18},
+		{"w*b", types.T_decimal256, 46, 12},
 		{"w DIV b", types.T_int64, 20, 0}, {"w%b", types.T_decimal128, 34, 10},
 		{"i-j", types.T_int32, 32, -1}, {"i/j", types.T_float64, 0, 0},
 		{"a+f", types.T_float64, 0, 2}, {"a/f", types.T_float64, 0, 2},
@@ -573,6 +689,49 @@ func TestQueryPublicationArithmeticCatalogSignatures(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, frozen.Columns, 1)
 			require.Equal(t, Type{Id: int32(c.oid), Width: c.width, Scale: c.scale}, frozen.Columns[0].Type)
+		})
+	}
+	for _, c := range []struct {
+		expr  string
+		out   types.T
+		width int32
+		scale int32
+	}{
+		{"a/b", types.T_decimal128, 18, 10},
+		{"w/b", types.T_decimal256, 44, 18},
+	} {
+		t.Run(c.expr, func(t *testing.T) {
+			definition := &pubsub.QueryPublicationDefinition{
+				SQL: "select " + c.expr + " as result from terms", LowerCaseTableNames: 1,
+				SQLMode: "NO_UNSIGNED_SUBTRACTION", DivPrecisionIncrement: 8,
+			}
+			stmt, err := ParseQueryPublicationSelect(t.Context(), definition)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = BuildQueryPublicationDefinition(ctx, stmt, meta, 1, definition.SQLMode, definition.DivPrecisionIncrement)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+			require.ErrorContains(t, err, "DECIMAL division (/) in a query publication")
+			rebound, err := RebindQueryPublicationDefinition(ctx, stmt, meta, nil, definition)
+			require.NoError(t, err)
+			require.Len(t, rebound.Columns, 1)
+			require.Equal(t, Type{Id: int32(c.out), Width: c.width, Scale: c.scale}, rebound.Columns[0].Type)
+		})
+	}
+	for _, sql := range []string{
+		"select a/i as result from terms",
+		"select i/a as result from terms",
+		"select 1.0/2.0 as result from terms",
+		"select (a/b)+i as result from terms",
+		"select a as result from terms where (a/b) > 0",
+		"select l.a as result from terms l join terms r on (l.a/r.b) > 0",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			_, err = BuildQueryPublicationDefinition(ctx, stmt.(*tree.Select), meta, 1, "", 4)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+			require.ErrorContains(t, err, "DECIMAL division (/) in a query publication")
 		})
 	}
 }
