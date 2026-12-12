@@ -451,6 +451,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			cwft.stmt,
 			execCtx.input.isPreparedExpr(),
 			planningInput,
+			executionOwnerOf(cwft.stmt),
 		)
 		if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
 			var reqErr error
@@ -465,6 +466,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.stmt,
 				execCtx.input.isPreparedExpr(),
 				planningInput,
+				executionOwnerOf(cwft.stmt),
 			)
 		}
 		if err != nil {
@@ -3206,7 +3208,7 @@ func (cwft *TxnComputationWrapper) validatedExecutionIntent() *plan2.ExecutionIn
 }
 
 func (cwft *TxnComputationWrapper) rebuildWithoutCapturedAccess(execCtx *ExecCtx) (*plan2.Plan, error) {
-	rebuilt, err := buildPlanWithPrepareMode(execCtx.reqCtx, cwft.ses, cwft.ses.GetTxnCompileCtx(), cwft.stmt, execCtx.input.isPreparedExpr(), nil)
+	rebuilt, err := buildPlanWithPrepareMode(execCtx.reqCtx, cwft.ses, cwft.ses.GetTxnCompileCtx(), cwft.stmt, execCtx.input.isPreparedExpr(), nil, executionOwnerOf(cwft.stmt))
 	if err != nil {
 		return nil, err
 	}
@@ -3538,7 +3540,7 @@ func buildPlanForCompileRetry(
 		input = plan2.NewPlanningInput(planningInputRoot(stmt), *intent, planningCompiler(compilerContext))
 	}
 	retryPlan, err := buildPlanWithPrepareMode(
-		ctx, ses, compilerContext, stmt, forcePrepare, input)
+		ctx, ses, compilerContext, stmt, forcePrepare, input, executionOwnerOf(stmt))
 	if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
 		if nextCtx, ok, ensureErr := ensureViewMetadataFromCtx(ctx, ViewAdmissionSurfaceInfoSchema); ensureErr != nil {
 			return nil, ensureErr
@@ -3546,7 +3548,7 @@ func buildPlanForCompileRetry(
 			ctx = nextCtx
 			compilerContext.SetContext(nextCtx)
 			retryPlan, err = buildPlanWithPrepareMode(
-				ctx, ses, compilerContext, stmt, forcePrepare, input)
+				ctx, ses, compilerContext, stmt, forcePrepare, input, executionOwnerOf(stmt))
 		}
 	}
 	if err != nil {
