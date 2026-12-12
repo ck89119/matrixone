@@ -654,6 +654,9 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 		// Numeric contexts use the raw storage value instead.
 		if !rawSpecial && isEnumOrSetPlanType(typ) {
 			expr, err = makeEnumOrSetDisplayValue(b.GetContext(), expr)
+			if err == nil {
+				b.builder.rememberEnumDomainWidth(typ, expr)
+			}
 		}
 		if err != nil {
 			errutil.ReportError(b.GetContext(), err)
@@ -717,6 +720,7 @@ func (b *baseBinder) baseBindSubquery(astExpr *tree.Subquery, isRoot bool) (*Exp
 		return nil, moerr.NewInvalidInput(b.GetContext(), "field reference doesn't support SUBQUERY")
 	}
 	subCtx := NewBindContext(b.builder, b.ctx)
+	subCtx.existenceOnly = astExpr.Exists
 	zeroScalarSourceSafe := !astExpr.Exists && zeroLimitScalarSourceSafe(astExpr.Select, subCtx)
 	udfResolutionCount := uint64(0)
 	udfExpansionDepth := uint32(0)
@@ -5516,6 +5520,10 @@ func storedSetBitmapExpr(expr *Expr) (*Expr, bool) {
 // or SET bitmap.  Keep this narrowly structural: only the wrappers made by
 // makeEnumOrSetDisplayValue are unwrapped.
 func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
+	return storedMySQLSpecialTypeExprForBuilder(expr, nil)
+}
+
+func storedMySQLSpecialTypeExprForBuilder(expr *Expr, builder *QueryBuilder) (*Expr, bool) {
 	if isSetDisplayValueExpr(expr) {
 		return storedSetBitmapExpr(expr)
 	}
@@ -5523,7 +5531,7 @@ func storedMySQLSpecialTypeExpr(expr *Expr) (*Expr, bool) {
 		return expr, false
 	}
 	fn := expr.GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCall(fn) {
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != moEnumCastIndexToValueFun || !validMySQLSpecialDisplayCallForBuilder(fn, builder) {
 		return expr, false
 	}
 	return DeepCopyExpr(fn.Args[1]), true
@@ -5732,11 +5740,17 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForSubqueryComparison(
 			// Keep the ordinal available until the comparison is bound.
 			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
 		case (op == "=" || op == "<>" || op == "!=") && enumPlainTextLiteral(leftItems[i]):
-			selected, found := enumComparisonCollation([]*Expr{leftItems[i], project}, subCtx)
+			// Resolve a direct display wrapper once. Both collation selection and
+			// ordinal recovery otherwise validate the same member domain.
+			comparisonProject := project
+			if raw, ok := storedMySQLSpecialTypeExprForBuilder(project, b.builder); ok && isEnumPlanType(&raw.Typ) {
+				comparisonProject = raw
+			}
+			selected, found := enumComparisonCollation([]*Expr{leftItems[i], comparisonProject}, subCtx)
 			if !found || selected.identity != types.EnumCollationGeneralCI {
 				continue
 			}
-			recovered, changed, err = enumComparisonOrdinal(project, subCtx, b.builder)
+			recovered, changed, err = enumComparisonOrdinal(comparisonProject, subCtx, b.builder)
 		default:
 			continue
 		}

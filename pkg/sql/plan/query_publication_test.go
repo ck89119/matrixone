@@ -401,6 +401,8 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 			Metadata: &planpb.QueryPublicationColumnMetadata{Width: 32}}}}
 	// Field 27 was already assigned to the warning count on 4.2 (varint 3).
 	require.NoError(t, q.Unmarshal([]byte{0xd8, 0x01, 0x03}))
+	// 4.2 uses field 28 for a length-delimited ResultColumnOrigin (column "id").
+	require.NoError(t, q.Unmarshal([]byte{0xe2, 0x01, 0x04, 0x22, 0x02, 'i', 'd'}))
 	copy := DeepCopyQuery(q)
 	require.Equal(t, uint32(3), copy.WarningExpressionCount)
 	require.NotSame(t, q.QueryPublicationResultColumns[0].Metadata, copy.QueryPublicationResultColumns[0].Metadata)
@@ -413,6 +415,7 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 	var decoded Query
 	require.NoError(t, decoded.Unmarshal(wire))
 	require.Equal(t, uint32(3), decoded.WarningExpressionCount)
+	require.Equal(t, []planpb.ResultColumnOrigin{{Column: "id"}}, decoded.ResultOrigins)
 	require.True(t, decoded.HasQueryPublicationMetadata)
 	require.Equal(t, []int32{2}, decoded.Nodes[1].GroupByHashKey)
 	require.Equal(t, []string{"copied_view"}, decoded.QueryPublicationReferences[0].OriginViews)

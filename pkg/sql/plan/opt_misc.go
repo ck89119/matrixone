@@ -202,8 +202,8 @@ func (builder *QueryBuilder) removeSimpleProjections(nodeID int32, parentType pl
 			childParentType = plan.Node_UNKNOWN
 		}
 		if parentType == plan.Node_UNKNOWN {
-			if _, boundToRowImage := builder.dmlRowFilters[nodeID]; boundToRowImage {
-				// Carry the caller's projection boundary through row validation.
+			if _, boundToInput := builder.rowBoundFilters[nodeID]; boundToInput {
+				// Carry the caller's projection boundary through the filter.
 				childParentType = parentType
 			}
 		}

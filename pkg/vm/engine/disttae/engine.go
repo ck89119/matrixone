@@ -1374,6 +1374,10 @@ func (e *Engine) RunGCScheduler(ctx context.Context) {
 	}
 }
 
+func (e *Engine) LocalInsertObjectRegistry() *colexec.LocalInsertObjectRegistry {
+	return e.localInsertObjects
+}
+
 func (e *Engine) NewLocalInsertObjectStream() *colexec.LocalInsertObjects {
 	if e.localInsertObjects == nil {
 		return nil
