@@ -24,6 +24,8 @@ import (
 
 func TestPlanReuseSeparatesExistingOwners(t *testing.T) {
 	query := func(q *plan.Query) *plan.Plan { return &plan.Plan{Plan: &plan.Plan_Query{Query: q}} }
+	graphAccesses := []*plan.GraphAccess{{DatabaseName: "db", RelationName: "graph"}}
+	publicationReferences := []*plan.QueryPublicationReference{{SubscriptionName: "sub", PublicationName: "pub"}}
 	for _, tc := range []struct {
 		name       string
 		plan       *plan.Plan
@@ -35,6 +37,11 @@ func TestPlanReuseSeparatesExistingOwners(t *testing.T) {
 		{name: "nonquery", plan: &plan.Plan{}, generation: planReuseDecision{true, true}, logical: true, physical: true},
 		{name: "empty query", plan: query(nil), logical: true, physical: true},
 		{name: "ordinary", plan: query(&plan.Query{}), generation: planReuseDecision{true, true}, logical: true, physical: true},
+		{name: "graph access without scan", plan: query(&plan.Query{GraphAccesses: graphAccesses}), generation: planReuseDecision{valid: true}},
+		{name: "query publication reference without scan", plan: query(&plan.Query{QueryPublicationReferences: publicationReferences}), generation: planReuseDecision{valid: true}},
+		{name: "graph access and query publication reference", plan: query(&plan.Query{
+			GraphAccesses: graphAccesses, QueryPublicationReferences: publicationReferences,
+		}), generation: planReuseDecision{valid: true}},
 		{name: "FK action", plan: query(&plan.Query{HasForeignKeyAction: true}), generation: planReuseDecision{true, true}},
 		{name: "view UDF metadata", plan: query(&plan.Query{ViewMetadataDependsOnUdf: true}), generation: planReuseDecision{true, true}, physical: true},
 		{name: "node flag is not a template rebuild policy", plan: query(&plan.Query{Nodes: []*plan.Node{{NodeType: plan.Node_VALUE_SCAN, NotCacheable: true}}}), generation: planReuseDecision{true, true}, logical: true, physical: true},

@@ -25,12 +25,18 @@ func TestPlanDescriptorMergedContracts(t *testing.T) {
 	// The compressed descriptor must agree with both generated Go contracts.
 	// Resolving a descriptor-only conflict by choosing either side loses one.
 	want := map[string]map[string]int32{
-		"Type":             {"numeric_attributes": 14},
-		"Function":         {"routine_call": 6},
-		"HashMapStats":     {"ranges": 11, "stringRanges": 12},
-		"Node":             {"dedup_key_exprs": 95, "mark_existence_only": 96, "unused1": 97, "read_policy": 98, "query_publication_ref": 200},
-		"PreInsertUkCtx":   {"key_diagnostic_exprs": 19},
-		"Query":            {"correlation": 19, "integer_precision": 20, "execution_dependent_access": 22, "select_lock_references": 21, "local_runtime_filter_domains": 23, "enum_set_result_types": 24, "routine_dependencies": 25, "query_publication_references": 27},
+		"Type":           {"numeric_attributes": 14},
+		"Function":       {"routine_call": 6},
+		"HashMapStats":   {"ranges": 11, "stringRanges": 12},
+		"Node":           {"dedup_key_exprs": 95, "mark_existence_only": 96, "unused1": 97, "read_policy": 98, "query_publication_ref": 200},
+		"PreInsertUkCtx": {"key_diagnostic_exprs": 19},
+		"Query": {
+			"correlation": 19, "integer_precision": 20, "select_lock_references": 21,
+			"execution_dependent_access": 22, "local_runtime_filter_domains": 23,
+			"enum_set_result_types": 24, "routine_dependencies": 25, "graph_accesses": 27,
+			"has_query_publication_metadata": 28, "query_publication_result_columns": 29,
+			"query_publication_references": 30,
+		},
 		"Expr":             {"candidate_filter": 27},
 		"CreateDatabase":   {"defaults": 5},
 		"AlterDatabase":    {"defaults": 3},
@@ -114,6 +120,10 @@ func TestMergedQueryMetadataRoundTrip(t *testing.T) {
 	original.QueryPublicationReferences = []*QueryPublicationReference{{
 		SubscriptionName: "sub", PublicationName: "pub",
 	}}
+	original.GraphAccesses = []*GraphAccess{{
+		DatabaseName: "db", RelationName: "graph",
+		ViewPath: []*ViewStep{{DatabaseName: "db", ViewName: "v"}},
+	}}
 	original.Nodes = append(original.Nodes, &Node{
 		NodeType: Node_TABLE_SCAN, NodeId: int32(len(original.Nodes)), ReadPolicy: 528, QueryPublicationRef: 1,
 	})
@@ -129,6 +139,7 @@ func TestMergedQueryMetadataRoundTrip(t *testing.T) {
 	require.Equal(t, original.EnumSetResultTypes, decoded.EnumSetResultTypes)
 	require.Equal(t, original.RoutineDependencies, decoded.RoutineDependencies)
 	require.Equal(t, original.QueryPublicationReferences, decoded.QueryPublicationReferences)
+	require.Equal(t, original.GraphAccesses, decoded.GraphAccesses)
 	require.Equal(t, original.Nodes, decoded.Nodes)
 }
 
