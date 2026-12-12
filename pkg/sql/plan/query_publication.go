@@ -686,8 +686,8 @@ func buildShowQueryPublicationTableNumber(ctx CompilerContext, sub *Subscription
 	return markQueryPublicationMetadata(returnByRewriteSQL(ctx, sql, pb.DataDefinition_SHOW_TABLES))
 }
 
-func queryPublicationColumns(ctx CompilerContext, sub *SubscriptionMeta, name string) ([]pubsub.QueryPublicationColumn, error) {
-	if tree.NewCStr(sub.Name, ctx.GetLowerCaseTableNames()).Compare() != tree.NewCStr(name, ctx.GetLowerCaseTableNames()).Compare() {
+func queryPublicationColumns(ctx CompilerContext, sub *SubscriptionMeta, name string, lower int64) ([]pubsub.QueryPublicationColumn, error) {
+	if tree.NewCStr(sub.Name, lower).Compare() != tree.NewCStr(name, lower).Compare() {
 		return nil, moerr.NewNoSuchTable(ctx.GetContext(), sub.SubName, name)
 	}
 	definition, err := availableQueryPublicationMetadata(ctx, sub)
@@ -720,7 +720,7 @@ func availableQueryPublicationMetadata(ctx CompilerContext, sub *SubscriptionMet
 }
 
 func buildShowQueryPublicationColumnNumber(ctx CompilerContext, sub *SubscriptionMeta, name string) (*Plan, error) {
-	columns, err := queryPublicationColumns(ctx, sub, name)
+	columns, err := queryPublicationColumns(ctx, sub, name, ctx.GetLowerCaseTableNames())
 	if err != nil {
 		return nil, err
 	}
@@ -729,7 +729,7 @@ func buildShowQueryPublicationColumnNumber(ctx CompilerContext, sub *Subscriptio
 }
 
 func buildShowQueryPublicationColumns(stmt *tree.ShowColumns, ctx CompilerContext, sub *SubscriptionMeta, name string, prepare bool) (*Plan, error) {
-	columns, err := queryPublicationColumns(ctx, sub, name)
+	columns, err := queryPublicationColumns(ctx, sub, name, ctx.GetLowerCaseTableNames())
 	if err != nil {
 		return nil, err
 	}

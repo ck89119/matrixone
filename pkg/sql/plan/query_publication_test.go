@@ -248,7 +248,8 @@ func TestQueryPublicationRuneCastBoundaries(t *testing.T) {
 
 type queryPublicationTestContext struct {
 	*MockCompilerContext
-	subscription *SubscriptionMeta
+	subscription    *SubscriptionMeta
+	currentDatabase string
 }
 
 func (ctx queryPublicationTestContext) ResolveQueryPublicationSource(meta *SubscriptionMeta, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
@@ -270,6 +271,9 @@ func (ctx queryPublicationTestContext) GetSubscriptionMeta(db string, snapshot *
 }
 
 func (ctx queryPublicationTestContext) DefaultDatabase() string {
+	if ctx.currentDatabase != "" {
+		return ctx.currentDatabase
+	}
 	if ctx.subscription != nil {
 		return ctx.subscription.DbName
 	}
@@ -697,6 +701,85 @@ func newQueryPublicationPlanContext(t *testing.T) queryPublicationTestContext {
 		mock.ctxt.objects[source.name] = &ObjectRef{Obj: int64(source.id), SchemaName: meta.DbName, ObjName: source.name}
 	}
 	return queryPublicationTestContext{MockCompilerContext: &mock.ctxt, subscription: meta}
+}
+
+func TestQueryPublicationParenthesizedCTEPageOrder(t *testing.T) {
+	ctx := newQueryPublicationPlanContext(t)
+	definition := ctx.install(t, "select id, amount as AmOuNt from publication_orders")
+	require.Equal(t, []string{"id", "AmOuNt"}, ctx.optimize(t, "select * from subscriber.export").GetHeadings())
+	const rootPage = "with q as (select 9 as v) (with q as (select 8 as v) select id from %s limit 2) order by %s + (select max(v) from q)"
+	const nestedPage = "with n as (select 1 as k), q as (((with n as (select 2 as k) select id from %s as t) order by (select max(k) from n), t.%s desc limit 2) limit 1) select id from q"
+	optimizeError := func(t *testing.T, sql string) uint16 {
+		t.Helper()
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		_, err = NewBaseOptimizer(ctx).Optimize(stmt, false, nil)
+		require.Error(t, err, "%s", sql)
+		code, ok := moerr.GetMoErrCode(err)
+		require.True(t, ok, "%v", err)
+		return code
+	}
+
+	for _, tc := range []struct {
+		name, page string
+	}{
+		{"unqualified order column", rootPage},
+		{"order column with table alias", nestedPage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := ctx.optimize(t, fmt.Sprintf(tc.page, "subscriber.export", "amount"))
+			require.Equal(t, []string{"id"}, query.GetHeadings())
+			refs := query.GetQueryPublicationReferences()
+			require.Len(t, refs, 1)
+			require.Equal(t, "subscriber", refs[0].GetSubscriptionName())
+			require.Equal(t, "export", refs[0].GetPublicationName())
+			require.Equal(t, definition.ID, refs[0].GetDefinitionId())
+
+			// batch_key exists on the physical table. In the subscription it
+			// must fail like an absent column in the same pagination form.
+			physical := ctx.optimize(t, fmt.Sprintf(tc.page, "publication_orders", "batch_key"))
+			require.Empty(t, physical.GetQueryPublicationReferences())
+			missing := optimizeError(t, fmt.Sprintf(tc.page, "publication_orders", "absent_order_column"))
+			require.Equal(t, missing, optimizeError(t, fmt.Sprintf(tc.page, "subscriber.export", "batch_key")))
+		})
+	}
+
+	t.Run("qualified star preserves public headings", func(t *testing.T) {
+		query := ctx.optimize(t, "with q as (select 9 as v) (with q as (select 8 as v) select t.* from subscriber.export t limit 2) order by amount + (select max(v) from q)")
+		require.Equal(t, []string{"id", "AmOuNt"}, query.GetHeadings())
+		require.Len(t, query.GetQueryPublicationReferences(), 1)
+	})
+}
+
+func TestQueryPublicationCatalogRelationColumnsScope(t *testing.T) {
+	ctx := newQueryPublicationPlanContext(t)
+	ctx.install(t, "select id, amount as AmOuNt from publication_orders")
+	ctx.currentDatabase = "subscriber"
+	builder := &QueryBuilder{compCtx: ctx}
+	for _, tc := range []struct {
+		name, schema, relation string
+		scope                  BindContext
+		iceberg                *tree.IcebergRefSpec
+		want                   []string
+	}{
+		{name: "session default", relation: "export", want: []string{"id", "AmOuNt"}},
+		{name: "effective database takes precedence", relation: "export", scope: BindContext{defaultDatabase: "sales"}},
+		{name: "wrong relation name", schema: "subscriber", relation: "publication_orders_missing"},
+		{name: "no subscription", schema: "sales", relation: "export"},
+		{name: "inherited snapshot", schema: "subscriber", relation: "export", scope: BindContext{snapshot: &Snapshot{}}},
+		{name: "iceberg reference", schema: "subscriber", relation: "export", iceberg: &tree.IcebergRefSpec{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relation := tree.NewTableName(tree.Identifier(tc.relation), tree.ObjectNamePrefix{
+				SchemaName: tree.Identifier(tc.schema), ExplicitSchema: tc.schema != "",
+			}, nil)
+			relation.IcebergRef = tc.iceberg
+			scope := tc.scope
+			scope.lower = 1
+			require.Equal(t, tc.want, builder.catalogRelationColumns(&scope, relation))
+		})
+	}
 }
 
 // Only capture the expressions and boundaries under test. Projection elimination
